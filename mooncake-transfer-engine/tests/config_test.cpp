@@ -1107,6 +1107,48 @@ TEST_F(RdmaWorkerIdleSpinEnvTest, NumericSuffixKeepsDefault) {
     EXPECT_EQ(config.rdma_worker_idle_spin_us, 17u);
 }
 
+// MC_EP_IDLE_TIMEOUT_SECS controls idle RDMA endpoint eviction. Default is
+// 1800 seconds, 0 disables eviction, and malformed values must not silently
+// disable it by resolving to 0.
+class EpIdleTimeoutEnvTest : public ::testing::Test {
+   protected:
+    void TearDown() override { ::unsetenv("MC_EP_IDLE_TIMEOUT_SECS"); }
+};
+
+TEST_F(EpIdleTimeoutEnvTest, DefaultIs1800WhenUnset) {
+    ::unsetenv("MC_EP_IDLE_TIMEOUT_SECS");
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.ep_idle_timeout_secs, 1800u);
+}
+
+TEST_F(EpIdleTimeoutEnvTest, ValidOverrideIsApplied) {
+    ASSERT_EQ(::setenv("MC_EP_IDLE_TIMEOUT_SECS", "3600", 1), 0);
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.ep_idle_timeout_secs, 3600u);
+}
+
+TEST_F(EpIdleTimeoutEnvTest, ZeroDisablesIdleEviction) {
+    ASSERT_EQ(::setenv("MC_EP_IDLE_TIMEOUT_SECS", "0", 1), 0);
+    GlobalConfig config;
+    config.ep_idle_timeout_secs = 99;  // sentinel must be overwritten by 0
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.ep_idle_timeout_secs, 0u);
+}
+
+TEST_F(EpIdleTimeoutEnvTest, InvalidValuesKeepCurrentTimeout) {
+    for (const char* value : {"", "-1", "abc", "1800s", " 10", "10 ", "1.5",
+                              "18446744073709551616"}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(::setenv("MC_EP_IDLE_TIMEOUT_SECS", value, 1), 0);
+        GlobalConfig config;
+        config.ep_idle_timeout_secs = 77;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.ep_idle_timeout_secs, 77u);
+    }
+}
+
 // --- MC_MAX_RECV_WR (1-65535, clamped to device max_qp_wr) ---
 
 class MaxRecvWrEnvTest : public ::testing::Test {

@@ -1716,6 +1716,8 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
             if (!completed) continue;
             assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+            if (completed->rdma.endpoint && wc[i].status == IBV_WC_SUCCESS)
+                completed->rdma.endpoint->noteUsed();
             if (completed->rdma.qp_depth) {
                 if (completed->rdma.qp_depth != last_qp_depth) {
                     flush_qp_depth();
@@ -1788,6 +1790,8 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+        if (completed->rdma.endpoint && wc[i].status == IBV_WC_SUCCESS)
+            completed->rdma.endpoint->noteUsed();
 #ifdef WITH_METRICS
         auto *rail = completed->rdma.endpoint
                          ? completed->rdma.endpoint->railCounters()
@@ -2826,6 +2830,7 @@ GidRefreshResult WorkerPool::refreshPublishedLocalGid() {
 void WorkerPool::monitorWorker() {
     bindToSocket(numa_socket_id_);
     auto last_reset_ts = getCurrentTimeInNano();
+    auto last_endpoint_log_ts = last_reset_ts;
     CqTimeoutDiagnostic cq_timeout_diagnostic;
     while (workers_running_) {
         const uint64_t current_ts =
@@ -2838,6 +2843,19 @@ void WorkerPool::monitorWorker() {
         maybeReactivateContext();
         maybeRecoverLocalDct(current_ts);
         if (current_ts - last_reset_ts > 1000000000ll) {
+            const uint64_t idle_timeout_secs =
+                globalConfig().ep_idle_timeout_secs;
+            if (idle_timeout_secs > 0) {
+                auto evicted = context_.evictIdleEndpoints(idle_timeout_secs);
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+                for (const auto &entry : evicted) {
+                    adaptive_congestion_control_.retireEndpoint(
+                        entry.peer_nic_path, entry.endpoint.get());
+                }
+#else
+                (void)evicted;
+#endif
+            }
             // Drain endpoint_store_->waiting_list_ even when no new
             // insertions are happening. Without this, reclaim only runs
             // from RdmaContext::endpoint() and the waiting list grows
@@ -2850,6 +2868,14 @@ void WorkerPool::monitorWorker() {
             // Safety net for a recovery event that never reached us. See
             // issue #4694; TENT's equivalent is Workers::resumePausedContexts.
             resumePausedContext();
+            if (current_ts - last_endpoint_log_ts >= 60000000000ll) {
+                LOG(INFO) << "RDMA endpoint inventory: context="
+                          << context_.deviceName()
+                          << ", active=" << context_.endpointCount()
+                          << ", waiting_reclaim="
+                          << context_.waitingListSize();
+                last_endpoint_log_ts = current_ts;
+            }
             last_reset_ts = current_ts;
         }
 

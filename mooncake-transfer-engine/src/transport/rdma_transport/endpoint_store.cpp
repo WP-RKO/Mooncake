@@ -27,11 +27,45 @@
 #include "transport/rdma_transport/rdma_endpoint.h"
 
 namespace mooncake {
+namespace {
+
+template <typename EndpointMap, typename GetEndpoint, typename RemoveFromFifo>
+std::vector<EvictedEndpoint> evictIdleImpl(
+    EndpointMap &endpoint_map,
+    std::unordered_set<std::shared_ptr<RdmaEndPoint>> &waiting_list,
+    std::atomic<size_t> &waiting_list_len, uint64_t idle_timeout_secs,
+    GetEndpoint get_endpoint, RemoveFromFifo remove_from_fifo) {
+    std::vector<EvictedEndpoint> evicted;
+    if (idle_timeout_secs == 0) return evicted;
+    for (auto iter = endpoint_map.begin(); iter != endpoint_map.end();) {
+        const std::string &peer_nic_path = iter->first;
+        auto endpoint = get_endpoint(iter);
+        if (!endpoint || !endpoint->canEvictIdle(idle_timeout_secs)) {
+            ++iter;
+            continue;
+        }
+        endpoint->beginDestroy();
+        waiting_list.insert(endpoint);
+        waiting_list_len.fetch_add(1, std::memory_order_relaxed);
+        evicted.push_back({peer_nic_path, endpoint});
+        LOG(INFO) << peer_nic_path << " evicted after " << idle_timeout_secs
+                  << "s idle";
+        remove_from_fifo(peer_nic_path);
+        iter = endpoint_map.erase(iter);
+    }
+    return evicted;
+}
+
+}  // namespace
+
 std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::getEndpoint(
     const std::string &peer_nic_path) {
     RWSpinlock::ReadGuard guard(endpoint_map_lock_);
     auto iter = endpoint_map_.find(peer_nic_path);
-    if (iter != endpoint_map_.end()) return iter->second;
+    if (iter != endpoint_map_.end()) {
+        iter->second->noteUsed();
+        return iter->second;
+    }
     return nullptr;
 }
 
@@ -52,7 +86,9 @@ std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::insertEndpoint(
     if (endpoint_map_.find(peer_nic_path) != endpoint_map_.end()) {
         LOG(INFO) << "Endpoint " << peer_nic_path
                   << " already exists in FIFOEndpointStore";
-        return endpoint_map_[peer_nic_path];
+        auto existing = endpoint_map_[peer_nic_path];
+        existing->noteUsed();
+        return existing;
     }
     if (!cq) {
         LOG(ERROR) << "Cannot insert endpoint " << peer_nic_path
@@ -76,6 +112,7 @@ std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::insertEndpoint(
     fifo_list_.push_back(peer_nic_path);
     auto it = fifo_list_.end();
     fifo_map_[peer_nic_path] = --it;
+    endpoint->noteUsed();
     return endpoint;
 }
 
@@ -133,6 +170,21 @@ void FIFOEndpointStore::evictEndpoint() {
     waiting_list_.insert(victim_endpoint);
     endpoint_map_.erase(victim);
     return;
+}
+
+std::vector<EvictedEndpoint> FIFOEndpointStore::evictIdle(
+    uint64_t idle_timeout_secs) {
+    if (idle_timeout_secs == 0) return {};
+    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+    return evictIdleImpl(
+        endpoint_map_, waiting_list_, waiting_list_len_, idle_timeout_secs,
+        [](auto iter) -> std::shared_ptr<RdmaEndPoint> { return iter->second; },
+        [this](const std::string &peer_nic_path) {
+            auto fifo_iter = fifo_map_.find(peer_nic_path);
+            if (fifo_iter == fifo_map_.end()) return;
+            fifo_list_.erase(fifo_iter->second);
+            fifo_map_.erase(fifo_iter);
+        });
 }
 
 void FIFOEndpointStore::reclaimEndpoint() {
@@ -198,6 +250,15 @@ void FIFOEndpointStore::testOnlyInsertWaiting(
     waiting_list_len_++;
 }
 
+void FIFOEndpointStore::testOnlyInsertEndpoint(
+    const std::string &peer_nic_path, std::shared_ptr<RdmaEndPoint> ep) {
+    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+    endpoint_map_[peer_nic_path] = ep;
+    fifo_list_.push_back(peer_nic_path);
+    auto it = fifo_list_.end();
+    fifo_map_[peer_nic_path] = --it;
+}
+
 std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::getEndpoint(
     const std::string &peer_nic_path) {
     RWSpinlock::ReadGuard guard(endpoint_map_lock_);
@@ -206,6 +267,7 @@ std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::getEndpoint(
         iter->second.second.store(
             true, std::memory_order_relaxed);  // This is safe within read lock
                                                // because of idempotence
+        iter->second.first->noteUsed();
         return iter->second.first;
     }
     // LOG(INFO) << "Endpoint " << peer_nic_path << " not found in
@@ -230,7 +292,9 @@ std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::insertEndpoint(
     if (endpoint_map_.find(peer_nic_path) != endpoint_map_.end()) {
         LOG(INFO) << "Endpoint " << peer_nic_path
                   << " already exists in SIEVEEndpointStore";
-        return endpoint_map_[peer_nic_path].first;
+        auto existing = endpoint_map_[peer_nic_path].first;
+        existing->noteUsed();
+        return existing;
     }
     if (!cq) {
         LOG(ERROR) << "Cannot insert endpoint " << peer_nic_path
@@ -253,6 +317,7 @@ std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::insertEndpoint(
     endpoint_map_[peer_nic_path] = std::make_pair(endpoint, true);
     fifo_list_.push_front(peer_nic_path);
     fifo_map_[peer_nic_path] = fifo_list_.begin();
+    endpoint->noteUsed();
     return endpoint;
 }
 
@@ -332,6 +397,30 @@ void SIEVEEndpointStore::evictEndpoint() {
     waiting_list_.insert(victim_instance);
     endpoint_map_.erase(victim);
     return;
+}
+
+std::vector<EvictedEndpoint> SIEVEEndpointStore::evictIdle(
+    uint64_t idle_timeout_secs) {
+    if (idle_timeout_secs == 0) return {};
+    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+    return evictIdleImpl(
+        endpoint_map_, waiting_list_, waiting_list_len_, idle_timeout_secs,
+        [](auto iter) -> std::shared_ptr<RdmaEndPoint> {
+            return iter->second.first;
+        },
+        [this](const std::string &peer_nic_path) {
+            auto fifo_iter = fifo_map_.find(peer_nic_path);
+            if (fifo_iter == fifo_map_.end()) return;
+            if (hand_.has_value() && hand_.value() == fifo_iter->second) {
+                if (fifo_iter->second == fifo_list_.begin()) {
+                    hand_ = std::nullopt;
+                } else {
+                    hand_ = std::prev(fifo_iter->second);
+                }
+            }
+            fifo_list_.erase(fifo_iter->second);
+            fifo_map_.erase(fifo_iter);
+        });
 }
 
 void SIEVEEndpointStore::reclaimEndpoint() {

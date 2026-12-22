@@ -16,7 +16,9 @@
 #define RDMA_ENDPOINT_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -123,6 +125,14 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
                 inactive_time_.load(std::memory_order_relaxed)) /
                1000000000.0;
     }
+
+    // Records endpoint activity using a steady clock so wall-clock jumps
+    // cannot make an endpoint look idle.
+    void noteUsed();
+    // True when the endpoint is not handshaking/retiring, has no in-flight
+    // WRs, and has been inactive for at least idle_timeout_secs. A timeout of
+    // 0 disables idle eviction.
+    bool canEvictIdle(uint64_t idle_timeout_secs) const;
 
    public:
     bool connected() const { return isConnectedStatus(status()); }
@@ -320,6 +330,7 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     ibv_cq *cq_;
     std::atomic<int> *cq_outstanding_;
     std::atomic<uint64_t> inactive_time_;
+    std::atomic<uint64_t> last_used_ns_;
     bool finish_destroy_timeout_logged_ = false;
     int finish_destroy_retries_ = 0;
 };

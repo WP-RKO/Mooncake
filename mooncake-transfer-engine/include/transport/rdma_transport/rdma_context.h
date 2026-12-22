@@ -34,6 +34,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "common.h"
 #include "rdma_gid_probe.h"
@@ -74,6 +75,11 @@ class RdmaTransport;
 class RdmaContextTestPeer;
 class WorkerPool;
 class EndpointStore;
+
+struct EvictedEndpoint {
+    std::string peer_nic_path;
+    std::shared_ptr<RdmaEndPoint> endpoint;
+};
 
 // The peer buffer and HCA that submitPostSend() used last. Passing it to every
 // submitPostSend() of one submission keeps later flushes to that buffer on the
@@ -271,9 +277,18 @@ class RdmaContext {
     // load while evictions/deletions continue). See issue #1845.
     void reclaimEndpoints();
 
+    // Evict active endpoints idle for at least idle_timeout_secs. A timeout of
+    // 0 is a no-op. Returned endpoints have been retired into the waiting list
+    // and still require reclaimEndpoints() to release their resources.
+    std::vector<EvictedEndpoint> evictIdleEndpoints(
+        uint64_t idle_timeout_secs);
+
     // Number of endpoints awaiting reclaim. For tests and operator
     // observability.
     size_t waitingListSize() const;
+
+    // Number of active endpoints currently tracked by the endpoint store.
+    size_t endpointCount() const;
 
     // Test-only: push a pre-constructed endpoint into the store's
     // waiting_list_ so the reclaim path can be exercised without standing up

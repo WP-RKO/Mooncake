@@ -1276,8 +1276,18 @@ void RdmaContext::pruneConnectPause() { connect_pause_.prune(); }
 
 void RdmaContext::reclaimEndpoints() { endpoint_store_->reclaimEndpoint(); }
 
+std::vector<EvictedEndpoint> RdmaContext::evictIdleEndpoints(
+    uint64_t idle_timeout_secs) {
+    if (!endpoint_store_ || idle_timeout_secs == 0) return {};
+    return endpoint_store_->evictIdle(idle_timeout_secs);
+}
+
 size_t RdmaContext::waitingListSize() const {
     return endpoint_store_->waitingListSize();
+}
+
+size_t RdmaContext::endpointCount() const {
+    return endpoint_store_ ? endpoint_store_->getSize() : 0;
 }
 
 void RdmaContext::testOnlyInsertWaiting(std::shared_ptr<RdmaEndPoint> ep) {

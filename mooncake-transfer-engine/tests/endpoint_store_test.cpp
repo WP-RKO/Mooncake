@@ -42,6 +42,31 @@
 
 using namespace mooncake;
 
+namespace mooncake {
+class RdmaEndPointTestPeer {
+   public:
+    static void setLastUsedNs(RdmaEndPoint& endpoint, uint64_t ts_ns) {
+        endpoint.last_used_ns_.store(ts_ns, std::memory_order_relaxed);
+    }
+
+    static void setStatus(RdmaEndPoint& endpoint, RdmaEndPoint::Status status) {
+        endpoint.status_.store(status, std::memory_order_relaxed);
+    }
+
+    static void setOutstandingWr(RdmaEndPoint& endpoint, int depth) {
+        if (endpoint.qp_list_.empty()) endpoint.qp_list_.push_back(nullptr);
+        if (!endpoint.wr_depth_list_) {
+            endpoint.wr_depth_list_ =
+                new std::atomic<int>[endpoint.qp_list_.size()]();
+        }
+        for (size_t i = 0; i < endpoint.qp_list_.size(); ++i) {
+            endpoint.wr_depth_list_[i].store(0, std::memory_order_relaxed);
+        }
+        endpoint.wr_depth_list_[0].store(depth, std::memory_order_relaxed);
+    }
+};
+}  // namespace mooncake
+
 namespace {
 
 // Build an RdmaEndPoint that owns zero QPs and has active_=false. construct()
@@ -209,6 +234,146 @@ TEST_F(EndpointStoreTest,
         EXPECT_EQ(-1, store.deleteEndpointByPtr(stale_ptr));
     }
     EXPECT_EQ(sentinel, store.getEndpointByPtr(sentinel.get()));
+}
+
+template <typename StoreType>
+class EndpointIdleEvictionTest : public EndpointStoreTest {};
+
+using IdleEvictionStoreTypes =
+    ::testing::Types<FIFOEndpointStore, SIEVEEndpointStore>;
+TYPED_TEST_SUITE(EndpointIdleEvictionTest, IdleEvictionStoreTypes);
+
+TYPED_TEST(EndpointIdleEvictionTest, EvictsOnlyIdleEndpoints) {
+    TypeParam store(4);
+    auto idle_a = makeQuiescentEndpoint(*this->ctx_);
+    auto recent = makeQuiescentEndpoint(*this->ctx_);
+    auto idle_b = makeQuiescentEndpoint(*this->ctx_);
+    RdmaEndPointTestPeer::setLastUsedNs(*idle_a, 1);
+    RdmaEndPointTestPeer::setLastUsedNs(*idle_b, 1);
+
+    store.testOnlyInsertEndpoint("idle_a@peer", idle_a);
+    store.testOnlyInsertEndpoint("recent@peer", recent);
+    store.testOnlyInsertEndpoint("idle_b@peer", idle_b);
+
+    auto evicted = store.evictIdle(1);
+    ASSERT_EQ(evicted.size(), 2u);
+    EXPECT_EQ(store.getSize(), 1u);
+    EXPECT_EQ(store.waitingListSize(), 2u);
+
+    std::unordered_set<std::string> evicted_paths;
+    for (const auto& entry : evicted) {
+        evicted_paths.insert(entry.peer_nic_path);
+        EXPECT_TRUE(entry.endpoint->retired());
+    }
+    EXPECT_EQ(evicted_paths.count("idle_a@peer"), 1u);
+    EXPECT_EQ(evicted_paths.count("idle_b@peer"), 1u);
+    EXPECT_EQ(store.getEndpoint("recent@peer"), recent);
+}
+
+TYPED_TEST(EndpointIdleEvictionTest, ZeroTimeoutDisablesEviction) {
+    TypeParam store(4);
+    auto endpoint = makeQuiescentEndpoint(*this->ctx_);
+    RdmaEndPointTestPeer::setLastUsedNs(*endpoint, 1);
+    store.testOnlyInsertEndpoint("peer@nic", endpoint);
+
+    auto evicted = store.evictIdle(0);
+    EXPECT_TRUE(evicted.empty());
+    EXPECT_EQ(store.getSize(), 1u);
+    EXPECT_EQ(store.waitingListSize(), 0u);
+    EXPECT_FALSE(endpoint->retired());
+}
+
+TYPED_TEST(EndpointIdleEvictionTest, RecentEndpointIsNotEvicted) {
+    TypeParam store(4);
+    auto endpoint = makeQuiescentEndpoint(*this->ctx_);
+    store.testOnlyInsertEndpoint("peer@nic", endpoint);
+
+    auto evicted = store.evictIdle(1);
+    EXPECT_TRUE(evicted.empty());
+    EXPECT_EQ(store.getSize(), 1u);
+    EXPECT_EQ(store.waitingListSize(), 0u);
+}
+
+TYPED_TEST(EndpointIdleEvictionTest, SkipsHandshakingAndRetiredStatuses) {
+    for (auto status : {RdmaEndPoint::CONNECTING, RdmaEndPoint::DESTROYING,
+                        RdmaEndPoint::DESTROYED}) {
+        SCOPED_TRACE(static_cast<int>(status));
+        TypeParam store(4);
+        auto endpoint = makeQuiescentEndpoint(*this->ctx_);
+        RdmaEndPointTestPeer::setStatus(*endpoint, status);
+        RdmaEndPointTestPeer::setLastUsedNs(*endpoint, 1);
+        store.testOnlyInsertEndpoint("peer@nic", endpoint);
+
+        auto evicted = store.evictIdle(1);
+        EXPECT_TRUE(evicted.empty());
+        EXPECT_EQ(store.getSize(), 1u);
+        EXPECT_EQ(store.waitingListSize(), 0u);
+    }
+}
+
+TYPED_TEST(EndpointIdleEvictionTest, SkipsEndpointWithInflightWr) {
+    TypeParam store(4);
+    auto endpoint = makeQuiescentEndpoint(*this->ctx_);
+    RdmaEndPointTestPeer::setStatus(*endpoint, RdmaEndPoint::CONNECTED);
+    RdmaEndPointTestPeer::setLastUsedNs(*endpoint, 1);
+    RdmaEndPointTestPeer::setOutstandingWr(*endpoint, 1);
+    store.testOnlyInsertEndpoint("peer@nic", endpoint);
+
+    EXPECT_TRUE(store.evictIdle(1).empty());
+    EXPECT_EQ(store.getSize(), 1u);
+
+    RdmaEndPointTestPeer::setOutstandingWr(*endpoint, 0);
+    auto evicted = store.evictIdle(1);
+    ASSERT_EQ(evicted.size(), 1u);
+    EXPECT_EQ(store.getSize(), 0u);
+    EXPECT_EQ(store.waitingListSize(), 1u);
+}
+
+TYPED_TEST(EndpointIdleEvictionTest, GetEndpointRefreshesActivityTimestamp) {
+    TypeParam store(4);
+    auto endpoint = makeQuiescentEndpoint(*this->ctx_);
+    RdmaEndPointTestPeer::setLastUsedNs(*endpoint, 1);
+    store.testOnlyInsertEndpoint("peer@nic", endpoint);
+
+    ASSERT_EQ(store.getEndpoint("peer@nic"), endpoint);
+    EXPECT_TRUE(store.evictIdle(1).empty());
+    EXPECT_EQ(store.getSize(), 1u);
+}
+
+TYPED_TEST(EndpointIdleEvictionTest, ReclaimReleasesIdleEvictedEndpoints) {
+    TypeParam store(4);
+    auto endpoint = makeQuiescentEndpoint(*this->ctx_);
+    RdmaEndPointTestPeer::setLastUsedNs(*endpoint, 1);
+    store.testOnlyInsertEndpoint("peer@nic", endpoint);
+
+    ASSERT_EQ(store.evictIdle(1).size(), 1u);
+    EXPECT_EQ(store.waitingListSize(), 1u);
+    store.reclaimEndpoint();
+    EXPECT_EQ(store.waitingListSize(), 0u);
+}
+
+TEST_F(EndpointStoreTest, SieveHandSurvivesIdleEviction) {
+    SIEVEEndpointStore store(4);
+    auto a = makeQuiescentEndpoint(*ctx_);
+    auto b = makeQuiescentEndpoint(*ctx_);
+    auto c = makeQuiescentEndpoint(*ctx_);
+    store.testOnlyInsertEndpoint("a@peer", a);
+    store.testOnlyInsertEndpoint("b@peer", b);
+    store.testOnlyInsertEndpoint("c@peer", c);
+
+    // Capacity eviction sets hand_ to the surviving candidate b. Idle
+    // eviction then removes that node and the rest; hand_ must stay valid.
+    store.evictEndpoint();
+    RdmaEndPointTestPeer::setLastUsedNs(*b, 1);
+    RdmaEndPointTestPeer::setLastUsedNs(*c, 1);
+    EXPECT_EQ(store.evictIdle(1).size(), 2u);
+    EXPECT_EQ(store.getSize(), 0u);
+
+    auto d = makeQuiescentEndpoint(*ctx_);
+    store.testOnlyInsertEndpoint("d@peer", d);
+    store.evictEndpoint();
+    EXPECT_EQ(store.getSize(), 0u);
+    EXPECT_EQ(store.waitingListSize(), 4u);
 }
 
 }  // namespace

@@ -222,6 +222,9 @@ struct GlobalConfig {
     // size grow back when a request is very large.
     size_t eic_max_slices = 64;
     EndpointStoreType endpoint_store_type = EndpointStoreType::SIEVE;
+    // Evict RDMA endpoints with no recorded activity for this many seconds.
+    // 0 disables idle eviction. Override via MC_EP_IDLE_TIMEOUT_SECS.
+    uint64_t ep_idle_timeout_secs = 1800;
     int ib_traffic_class = -1;
     // InfiniBand Service Level (SL), 0-15. -1 = use default (0).
     // Maps to a Virtual Lane on the switch for QoS isolation, e.g. to

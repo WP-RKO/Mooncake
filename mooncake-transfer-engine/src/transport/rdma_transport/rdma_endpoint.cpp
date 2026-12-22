@@ -85,6 +85,15 @@ static std::string gidToString(const ibv_gid &gid) {
     return buffer;
 }
 
+namespace {
+uint64_t steadyNowNanos() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+}  // namespace
+
 RdmaEndPoint::RdmaEndPoint(RdmaContext &context)
     : context_(context),
       endpoint_id_(context.allocateEndpointId()),
@@ -95,7 +104,39 @@ RdmaEndPoint::RdmaEndPoint(RdmaContext &context)
       wr_depth_list_(nullptr),
       active_(true),
       cq_(nullptr),
-      cq_outstanding_(nullptr) {}
+      cq_outstanding_(nullptr),
+      last_used_ns_(steadyNowNanos()) {}
+
+void RdmaEndPoint::noteUsed() {
+    last_used_ns_.store(steadyNowNanos(), std::memory_order_relaxed);
+}
+
+bool RdmaEndPoint::canEvictIdle(uint64_t idle_timeout_secs) const {
+    if (idle_timeout_secs == 0) return false;
+
+    RWSpinlock::ReadGuard guard(lock_);
+    const auto current_status = status_.load(std::memory_order_acquire);
+    if (current_status == CONNECTING || current_status == DESTROYING ||
+        current_status == DESTROYED)
+        return false;
+
+    if (wr_depth_list_) {
+        for (size_t i = 0; i < qp_list_.size(); ++i) {
+            if (wr_depth_list_[i].load(std::memory_order_relaxed) != 0)
+                return false;
+        }
+    }
+
+    constexpr uint64_t kNsPerSecond = 1000000000ull;
+    const uint64_t timeout_ns =
+        idle_timeout_secs > UINT64_MAX / kNsPerSecond
+            ? UINT64_MAX
+            : idle_timeout_secs * kNsPerSecond;
+    const uint64_t now_ns = steadyNowNanos();
+    const uint64_t last_used_ns =
+        last_used_ns_.load(std::memory_order_relaxed);
+    return now_ns >= last_used_ns && now_ns - last_used_ns >= timeout_ns;
+}
 
 RdmaEndPoint::~RdmaEndPoint() {
     // In normal flow, beginDestroy()+finishDestroy() should have been
@@ -620,6 +661,7 @@ void RdmaEndPoint::handleNotificationCompletion(
         s.fail(ERR_ENDPOINT, !isLocalNotificationFault(wc.status));
         return;
     }
+    noteUsed();
     const size_t slot = wc.wr_id % kNotifySlots;
     if (wc.opcode == IBV_WC_SEND && s.pending) {
         --s.pending;
@@ -688,6 +730,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
     {
         RWSpinlock::WriteGuard guard(lock_);
         if (readyToSend()) {
+            noteUsed();
             LOG(INFO) << "Connection has been established";
             return 0;
         }
@@ -877,6 +920,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
                         ready_wait_start_ts_.store(0,
                                                    std::memory_order_relaxed);
                         status_.store(CONNECTED, std::memory_order_relaxed);
+                        noteUsed();
                         LOG(INFO) << "Peer does not support RDMA ready ACK, "
                                      "reusing connection.";
                         return 0;
@@ -973,6 +1017,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
                         ready_wait_start_ts_.store(0,
                                                    std::memory_order_relaxed);
                         status_.store(CONNECTED, std::memory_order_relaxed);
+                        noteUsed();
                         return 0;
                     }
                 } else {
@@ -1036,6 +1081,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
             }
             ready_wait_start_ts_.store(0, std::memory_order_relaxed);
             status_.store(CONNECTED, std::memory_order_relaxed);
+            noteUsed();
             return 0;
         }
     }
@@ -1067,6 +1113,7 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
 
         ready_wait_start_ts_.store(0, std::memory_order_relaxed);
         status_.store(CONNECTED, std::memory_order_relaxed);
+        noteUsed();
         LOG(INFO) << "Received RDMA ready ACK.";
         return 0;
     }
@@ -1108,6 +1155,7 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
                 LOG(INFO) << "Received same peer QP numbers, reusing "
                              "connection while waiting for ready ACK.";
             }
+            noteUsed();
             return 0;
         }
         // Different peer (e.g., peer restarted)
@@ -1166,6 +1214,7 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
                     ready_wait_start_ts_.store(0, std::memory_order_relaxed);
                     status_.store(CONNECTED, std::memory_order_relaxed);
                 }
+                noteUsed();
                 return 0;
             }
 
@@ -1370,6 +1419,7 @@ int RdmaEndPoint::submitPostSend(
 #else
     const size_t requested = slice_list.size();
 #endif
+    noteUsed();
     if (requested == 0) return 0;
     int cq_remaining = int(globalConfig().max_cqe) -
                        cq_outstanding_->load(std::memory_order_relaxed);
@@ -1590,6 +1640,7 @@ int RdmaEndPoint::doSetupConnection(
     peer_qp_num_list_ = std::move(peer_qp_num_list);
     has_connected_ = true;
     status_.store(connected_status, std::memory_order_relaxed);
+    noteUsed();
     return 0;
 }
 

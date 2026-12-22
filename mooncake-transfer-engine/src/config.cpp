@@ -829,6 +829,25 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    const char* ep_idle_timeout_secs_env =
+        std::getenv("MC_EP_IDLE_TIMEOUT_SECS");
+    if (ep_idle_timeout_secs_env) {
+        // Strict parse: a malformed value must not silently resolve to 0,
+        // which disables idle endpoint eviction.
+        uint64_t val = 0;
+        const char* end =
+            ep_idle_timeout_secs_env + strlen(ep_idle_timeout_secs_env);
+        auto [ptr, ec] =
+            std::from_chars(ep_idle_timeout_secs_env, end, val);
+        if (ec == std::errc() && ptr == end) {
+            config.ep_idle_timeout_secs = val;
+        } else {
+            LOG(WARNING) << "Invalid MC_EP_IDLE_TIMEOUT_SECS environment "
+                            "value: "
+                         << ep_idle_timeout_secs_env << ", keeping default";
+        }
+    }
+
     parseNicSelectionEnv("MC_EFA_NIC_SELECTION", config.efa_nic_selection);
     parseNicSelectionEnv("MC_RDMA_NIC_SELECTION", config.rdma_nic_selection);
 
@@ -1160,6 +1179,11 @@ void dumpGlobalConfig() {
     LOG(INFO) << "rdma_rail_pause_seconds = " << config.rdma_rail_pause_seconds;
     LOG(INFO) << "rdma_worker_idle_spin_us = "
               << config.rdma_worker_idle_spin_us;
+    LOG(INFO) << "ep_idle_timeout_secs = " << config.ep_idle_timeout_secs;
+    LOG(INFO) << "endpoint_store_type = "
+              << (config.endpoint_store_type == EndpointStoreType::FIFO
+                      ? "FIFO"
+                      : "SIEVE");
     {
         std::ostringstream oss;
         for (size_t i = 0; i < config.mlx5_qp_udp_sports.size(); ++i) {
